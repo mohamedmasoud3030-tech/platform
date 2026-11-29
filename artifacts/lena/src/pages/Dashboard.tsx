@@ -33,7 +33,6 @@ import "./dashboard.css";
 // procedures and the table remain untouched for a future real surface.
 type DashboardTab = "inquiries" | "projects";
 type ProjectStatus = "draft" | "published" | "archived";
-type ContentStatus = "draft" | "published" | "archived";
 type InquiryStatus =
   | "new" | "contacted" | "quoted" | "agreed"
   | "in_progress" | "completed" | "closed" | "archived"
@@ -54,13 +53,6 @@ type ProjectForm = {
   sortOrder: number;
 };
 
-type ContentForm = {
-  key: string;
-  title: string;
-  body: string;
-  status: ContentStatus;
-};
-
 const EMPTY_PROJECT: ProjectForm = {
   title: "",
   slug: "",
@@ -71,13 +63,6 @@ const EMPTY_PROJECT: ProjectForm = {
   repositoryUrl: "",
   status: "draft",
   sortOrder: 0,
-};
-
-const EMPTY_CONTENT: ContentForm = {
-  key: "",
-  title: "",
-  body: "",
-  status: "draft",
 };
 
 const TEXT = {
@@ -110,10 +95,7 @@ const TEXT = {
     projectUrl: "رابط المشروع",
     repositoryUrl: "رابط المستودع",
     sortOrder: "الترتيب",
-    key: "مفتاح المحتوى",
-    body: "النص",
     projectForm: "إضافة أو تعديل مشروع",
-    contentForm: "إضافة أو تعديل محتوى",
     inquiriesHint: "راجع الاستفسارات الجديدة وحدّث حالتها بعد التواصل.",
     filterStatus: "تصفية حسب الحالة",
     allStatuses: "كل الحالات",
@@ -128,10 +110,7 @@ const TEXT = {
     emptyProjectsTitle: "لم تنشر أي مشروع بعد",
     emptyProjectsBody: "المشاريع هي أقوى دليل يراه العميل قبل التواصل. أضف مشروعًا واحدًا كمسودة أولًا، وانشره عندما يصبح جاهزًا — لا يظهر للزوار إلا المنشور.",
     emptyProjectsAction: "فتح محرر المشاريع الكامل",
-    emptyContentTitle: "لا توجد مقاطع محتوى",
-    emptyContentBody: "هذه المساحة مخصصة لمقاطع نصية يعاد استخدامها لاحقًا. لا حاجة لاستخدامها الآن.",
     projectsHint: "لا يظهر للزوار إلا المشروع المنشور.",
-    contentHint: "لا يظهر للزوار إلا المحتوى المنشور.",
     statuses: {
       new: "استفسار جديد",
       contacted: "تم التواصل",
@@ -175,10 +154,7 @@ const TEXT = {
     projectUrl: "Project URL",
     repositoryUrl: "Repository URL",
     sortOrder: "Sort order",
-    key: "Content key",
-    body: "Body",
     projectForm: "Add or edit project",
-    contentForm: "Add or edit content",
     inquiriesHint: "Review new inquiries and update their status after follow-up.",
     filterStatus: "Filter by status",
     allStatuses: "All statuses",
@@ -193,10 +169,7 @@ const TEXT = {
     emptyProjectsTitle: "No published project yet",
     emptyProjectsBody: "Projects are the strongest proof a client sees before reaching out. Add one project as a draft first, and publish it when it is ready — only published projects are visible to visitors.",
     emptyProjectsAction: "Open the full project editor",
-    emptyContentTitle: "No content blocks",
-    emptyContentBody: "This space is for reusable text blocks. You do not need it right now.",
     projectsHint: "Only published projects are visible to visitors.",
-    contentHint: "Only published content is visible to visitors.",
     statuses: {
       new: "New inquiry",
       contacted: "Contacted",
@@ -237,15 +210,12 @@ export default function Dashboard() {
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [projectForm, setProjectForm] = useState<ProjectForm>(EMPTY_PROJECT);
   const [editingProjectId, setEditingProjectId] = useState<number | null>(null);
-  const [contentForm, setContentForm] = useState<ContentForm>(EMPTY_CONTENT);
-  const [editingContentId, setEditingContentId] = useState<number | null>(null);
   const utils = trpc.useUtils();
   const seo = pageSeo("dashboard", locale);
 
   const inquiriesQuery = trpc.inquiries.list.useQuery(undefined, { enabled: isAdmin });
   const filteredInquiries = (inquiriesQuery.data ?? []).filter((row) => matchesInquiryStatusFilter(row, statusFilter));
   const projectsQuery = trpc.projects.list.useQuery(undefined, { enabled: isAdmin });
-  const contentQuery = trpc.content.list.useQuery(undefined, { enabled: isAdmin });
   const newInquiriesQuery = trpc.inquiries.countNew.useQuery(undefined, { enabled: isAdmin });
   // The interface offers only what the server will actually authorise.
   const capabilitiesQuery = trpc.operations.capabilities.useQuery(undefined, { enabled: isAdmin });
@@ -269,30 +239,9 @@ export default function Dashboard() {
   const deleteProject = trpc.projects.delete.useMutation({
     onSuccess: () => utils.projects.invalidate(),
   });
-  const createContent = trpc.content.create.useMutation({
-    onSuccess: async () => {
-      await utils.content.invalidate();
-      resetContentForm();
-    },
-  });
-  const updateContent = trpc.content.update.useMutation({
-    onSuccess: async () => {
-      await utils.content.invalidate();
-      resetContentForm();
-    },
-  });
-  const deleteContent = trpc.content.delete.useMutation({
-    onSuccess: () => utils.content.invalidate(),
-  });
-
   function resetProjectForm() {
     setEditingProjectId(null);
     setProjectForm(EMPTY_PROJECT);
-  }
-
-  function resetContentForm() {
-    setEditingContentId(null);
-    setContentForm(EMPTY_CONTENT);
   }
 
   function submitProject(event: FormEvent<HTMLFormElement>) {
@@ -307,12 +256,6 @@ export default function Dashboard() {
     };
     if (editingProjectId) updateProject.mutate({ id: editingProjectId, ...payload });
     else createProject.mutate(payload);
-  }
-
-  function submitContent(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (editingContentId) updateContent.mutate({ id: editingContentId, ...contentForm });
-    else createContent.mutate(contentForm);
   }
 
   const seoHead = <SeoHead title={seo.title} description={seo.description} path="/dashboard" noindex />;
