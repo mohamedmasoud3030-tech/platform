@@ -46,31 +46,69 @@ function getRequestOrigin(req: Request): string {
   return `${proto}://${host}`;
 }
 
-function getRedirectUri(req: Request): string {
-  return `${getRequestOrigin(req)}${withBase("/api/oauth/callback")}`;
+/**
+ * Hosted deployments pin the OAuth origin explicitly through SITE_URL so the
+ * redirect URI and cookie security never depend on client-supplied
+ * forwarded-host or Host headers. Only a bare https origin is accepted (http is
+ * allowed for loopback addresses so local production-shape verification stays
+ * possible). Credentials, paths, query strings and fragments are rejected.
+ */
+function parseTrustedOrigin(value: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.username || url.password || url.search || url.hash) return null;
+  if (url.pathname !== "/" && url.pathname !== "") return null;
+  const isLoopback =
+    url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
+  if (url.protocol === "https:") return url.origin;
+  if (url.protocol === "http:" && isLoopback) return url.origin;
+  return null;
 }
 
-function isLocalhost(host: string): boolean {
-  return host.startsWith("localhost:") || host.startsWith("127.0.0.1:");
+/**
+ * The request-derived origin is only a local-development fallback
+ * (NODE_ENV != production), where no ingress sits in front of the server. In
+ * production a missing or invalid SITE_URL fails closed: callers receive null
+ * and the OAuth endpoints redirect to an error instead of trusting headers.
+ */
+function resolveRequestOrigin(req: Request): string | null {
+  const configured = getEnv("SITE_URL").trim();
+  if (configured) return parseTrustedOrigin(configured);
+  if (process.env.NODE_ENV === "production") return null;
+  try {
+    return getRequestOrigin(req);
+  } catch {
+    return null;
+  }
 }
 
-function getCookieOptions(req: Request, maxAge: number) {
-  const host = req.headers.host || "";
-  const localhost = isLocalhost(host);
+function getRedirectUri(origin: string): string {
+  return `${origin}${withBase("/api/oauth/callback")}`;
+}
+
+function getCookieOptions(origin: string | null, maxAge: number) {
+  // Fail-safe default: when the origin is unresolved (misconfiguration error
+  // paths), cookies keep the Secure attribute. Plain-HTTP cookies are only
+  // issued for an explicit http origin (loopback or the local-dev fallback).
+  const secure = origin ? origin.startsWith("https:") : true;
   return {
     httpOnly: true,
     path: cookiePath(),
     sameSite: "lax" as const,
-    secure: !localhost,
+    secure,
     maxAge,
   };
 }
 
-function clearOAuthStateCookie(req: Request, res: Response) {
+function clearOAuthStateCookie(origin: string | null, res: Response) {
   res.appendHeader(
     "set-cookie",
     cookie.serialize(OAUTH_STATE_COOKIE, "", {
-      ...getCookieOptions(req, 0),
+      ...getCookieOptions(origin, 0),
       expires: new Date(0),
     }),
   );
@@ -109,10 +147,10 @@ function readNextPath(req: Request): string {
   return sanitizeNextPath(cookies[OAUTH_NEXT_COOKIE]) ?? defaultPostLoginPath();
 }
 
-function clearNextCookie(req: Request, res: Response) {
+function clearNextCookie(origin: string | null, res: Response) {
   res.appendHeader(
     "set-cookie",
-    cookie.serialize(OAUTH_NEXT_COOKIE, "", { ...getCookieOptions(req, 0), expires: new Date(0) }),
+    cookie.serialize(OAUTH_NEXT_COOKIE, "", { ...getCookieOptions(origin, 0), expires: new Date(0) }),
   );
 }
 
@@ -178,7 +216,12 @@ export function createOAuthLoginHandler() {
     if (existing.user) return res.redirect(requestedNext ?? defaultPostLoginPath());
 
     try {
-      const redirectUri = getRedirectUri(req);
+      const origin = resolveRequestOrigin(req);
+      if (!origin) {
+        logger.error("OAuth login refused: SITE_URL is missing or invalid in production");
+        return res.redirect(loginErrorPath("unavailable"));
+      }
+      const redirectUri = getRedirectUri(origin);
       const state = randomBytes(32).toString("base64url");
       const url = new URL(`${getRequiredEnv("KIMI_AUTH_URL")}/api/oauth/authorize`);
       url.searchParams.set("client_id", getRequiredEnv("APP_ID"));
@@ -189,14 +232,14 @@ export function createOAuthLoginHandler() {
 
       res.setHeader(
         "set-cookie",
-        cookie.serialize(OAUTH_STATE_COOKIE, state, getCookieOptions(req, OAUTH_STATE_MAX_AGE_SECONDS)),
+        cookie.serialize(OAUTH_STATE_COOKIE, state, getCookieOptions(origin, OAUTH_STATE_MAX_AGE_SECONDS)),
       );
       res.appendHeader(
         "set-cookie",
         cookie.serialize(
           OAUTH_NEXT_COOKIE,
           requestedNext ?? "",
-          getCookieOptions(req, requestedNext ? OAUTH_STATE_MAX_AGE_SECONDS : 0),
+          getCookieOptions(origin, requestedNext ? OAUTH_STATE_MAX_AGE_SECONDS : 0),
         ),
       );
 
@@ -210,40 +253,47 @@ export function createOAuthLoginHandler() {
 
 export function createOAuthCallbackHandler() {
   return async (req: Request, res: Response) => {
+    const origin = resolveRequestOrigin(req);
+
     // If the user already has a valid session, skip the OAuth flow
     const existing = await createAuthContext(req);
     if (existing.user) {
       const target = readNextPath(req);
-      clearNextCookie(req, res);
+      clearNextCookie(origin, res);
       return res.redirect(target);
     }
 
     const { code, state, error } = req.query as Record<string, string>;
 
     if (error) {
-      clearOAuthStateCookie(req, res);
-      clearNextCookie(req, res);
+      clearOAuthStateCookie(origin, res);
+      clearNextCookie(origin, res);
       if (error === "access_denied") return res.redirect(loginErrorPath("cancelled"));
       return res.redirect(loginErrorPath("provider"));
     }
 
     if (!code || !state) {
-      clearOAuthStateCookie(req, res);
-      clearNextCookie(req, res);
+      clearOAuthStateCookie(origin, res);
+      clearNextCookie(origin, res);
       return res.redirect(loginErrorPath("incomplete"));
     }
 
     const cookies = cookie.parse(req.headers.cookie || "");
     const expectedState = cookies[OAUTH_STATE_COOKIE];
-    clearOAuthStateCookie(req, res);
+    clearOAuthStateCookie(origin, res);
 
     if (!expectedState || !safeCompare(expectedState, state)) {
-      clearNextCookie(req, res);
+      clearNextCookie(origin, res);
       return res.redirect(loginErrorPath("expired"));
     }
 
     try {
-      const redirectUri = getRedirectUri(req);
+      if (!origin) {
+        logger.error("OAuth callback refused: SITE_URL is missing or invalid in production");
+        clearNextCookie(origin, res);
+        return res.redirect(loginErrorPath("unavailable"));
+      }
+      const redirectUri = getRedirectUri(origin);
       const tokenResp = await exchangeAuthCode(code, redirectUri);
       const { userId } = await verifyProviderToken(tokenResp.access_token);
       const profile = await getUserProfile(tokenResp.access_token);
@@ -272,15 +322,15 @@ export function createOAuthCallbackHandler() {
 
       res.appendHeader(
         "set-cookie",
-        cookie.serialize(SESSION_COOKIE, token, getCookieOptions(req, SESSION_MAX_AGE_SECONDS)),
+        cookie.serialize(SESSION_COOKIE, token, getCookieOptions(origin, SESSION_MAX_AGE_SECONDS)),
       );
 
       const target = readNextPath(req);
-      clearNextCookie(req, res);
+      clearNextCookie(origin, res);
       return res.redirect(target);
     } catch (err) {
       logger.error({ err }, "OAuth callback failed");
-      clearNextCookie(req, res);
+      clearNextCookie(origin, res);
       return res.redirect(loginErrorPath("failed"));
     }
   };

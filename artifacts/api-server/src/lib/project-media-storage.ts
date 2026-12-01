@@ -81,10 +81,17 @@ export async function createSignedProjectMediaUpload(mimeType: string, size: num
   const payload = await response.json() as { url?: string; token?: string };
   if (!payload.url || !payload.token) throw new ProjectMediaStorageError("Upload authorization failed.", 502);
 
+  // The Storage API returns a path relative to the storage root
+  // (e.g. "/object/upload/sign/..."), not to the Supabase project origin.
+  // Prefix the /storage/v1 mount point or the signed PUT lands on a 404.
+  const storageRelative = payload.url.startsWith("/storage/v1")
+    ? payload.url
+    : `/storage/v1${payload.url}`;
+
   return {
     objectPath,
     publicUrl: publicObjectUrl(url, objectPath),
-    signedUrl: payload.url.startsWith("http") ? payload.url : `${url}${payload.url}`,
+    signedUrl: payload.url.startsWith("http") ? payload.url : `${url}${storageRelative}`,
     token: payload.token,
   };
 }
